@@ -1,0 +1,129 @@
+name: encode-seg
+run-name: encode-seg ${{ inputs.id }} ${{ inputs.idx }}
+# One time slice of a film, encoded in parallel with the other slices (fetch.yml dispatches these and collects the
+# slices from the temporary release part-<id>, then deletes it). Link is resolved from the sealed queue, never an input.
+on:
+  workflow_dispatch:
+    inputs:
+      id: { description: video id, required: true }
+      idx: { description: slice index, required: true }
+      start: { description: slice start seconds, required: true }
+      len: { description: slice length seconds (0 = to the end), required: true }
+      qualities: { description: "space separated qualities, e.g. 144 240 360 480 720 1080", required: true }
+      bitrate1080: { description: fitted 1080 bitrate for this film (bps), required: false }
+      url: { description: direct link (empty when job_id given), required: false }
+      job_id: { description: pqueue job id, required: false }
+      item_id: { description: item id in the job, required: false }
+      sources: { description: extra mirror URLs one per line, required: false }
+      referer: { description: Referer header, required: false }
+      preset: { description: x264 preset (default veryfast), required: false }
+permissions:
+  contents: write
+concurrency:
+  group: encode-seg-${{ inputs.id }}-${{ inputs.idx }}
+  cancel-in-progress: false
+jobs:
+  seg:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      GH_TOKEN: ${{ github.token }}
+      URL: ${{ inputs.url }}
+      VID: ${{ inputs.id }}
+      IDX: ${{ inputs.idx }}
+      START: ${{ inputs.start }}
+      LEN: ${{ inputs.len }}
+      QUALS: ${{ inputs.qualities }}
+      BR1080: ${{ inputs.bitrate1080 }}
+      JOB_ID: ${{ inputs.job_id }}
+      ITEM_ID: ${{ inputs.item_id }}
+      SOURCES: ${{ inputs.sources }}
+      REFERER: ${{ inputs.referer }}
+      PRESET: ${{ inputs.preset }}
+      SEAL_KEY: ${{ secrets.SEAL_KEY }}
+      FIREBASE_SA: ${{ secrets.FIREBASE_SA }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: encode slice
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf '%s' "$VID" | grep -Eq '^[a-z0-9]+$' || { echo "bad id"; exit 1; }
+          printf '%s %s %s' "$IDX" "$START" "$LEN" | grep -Eq '^[0-9]+ [0-9]+ [0-9]+$' || { echo "bad numbers"; exit 1; }
+          printf '%s' "$QUALS" | grep -Eq '^[0-9 ]+$' || { echo "bad qualities"; exit 1; }
+          if [ -z "$URL" ] && [ -n "$JOB_ID" ]; then
+            QL="$(node tools/queue_link.mjs "$JOB_ID" "${ITEM_ID:-$VID}")" || { echo "cannot read link"; exit 1; }
+            URL="$(printf '%s\n' "$QL" | sed -n 1p)"
+          fi
+          [ -n "$URL" ] || { echo "no url"; exit 1; }
+          # tools without apt-get update (that alone was ~90s of every job)
+          setup_tools() {
+            command -v ffmpeg >/dev/null 2>&1 && command -v ffprobe >/dev/null 2>&1 && return 0
+            sudo apt-get install -y -qq ffmpeg aria2 >/dev/null 2>&1 || true
+            command -v ffmpeg >/dev/null 2>&1 && return 0
+            echo "apt install unavailable: static ffmpeg fallback"
+            mkdir -p /opt/ffm
+            curl -fsSL --retry 3 --max-time 240 -o /tmp/ffm.tar.xz https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz \
+              && tar -xJf /tmp/ffm.tar.xz -C /opt/ffm --strip-components=1 && export PATH="/opt/ffm:$PATH" || true
+          }
+          setup_tools
+          mkdir -p work; SRC=work/src.bin
+          # تنزيل الملف كامل (بسرعة عالية) أفضل من قراءة range مباشرة من المصدر أثناء الترميز:
+          # ffmpeg على HTTP بيقرا قطع صغيرة وكل قطعة طلب، فالترميز بيتعلق على الشبكة (قياس: 251 ثانية لشريحة
+          # كانت المفروض تاخد ~104). التنزيل الكامل هنا بياخد ~10 ثواني وبيحرر الترميز من الشبكة.
+          curl_par() { # $1=url $2=out
+            local u="$1" o="$2" sz i n=8 pids=() got=0 chunk s e
+            sz="$(curl -sSIL --max-time 30 "$u" | awk 'BEGIN{IGNORECASE=1}/^content-length:/{v=$2}END{gsub(/\r/,"",v);print v}')"
+            case "$sz" in ''|*[!0-9]*) curl -sSL --retry 3 --max-time 3000 -C - -A "filmko-fetch/1.0" -o "$o" "$u"; return $? ;; esac
+            chunk=$(( (sz + n - 1) / n ))
+            for ((i=0;i<n;i++)); do
+              s=$((i*chunk)); e=$(( (i+1)*chunk - 1 )); [ "$e" -ge "$sz" ] && e=$((sz-1))
+              [ "$s" -le "$e" ] || continue
+              # --speed-limit/--speed-time kill a stalled range instead of waiting out --max-time: one slow connection
+              # was what made a slice take 11 minutes to download while its peers took 50 seconds.
+              curl -sSL --retry 3 --retry-delay 2 --speed-limit 1000000 --speed-time 60 --max-time 900 -r "$s-$e" -A "filmko-fetch/1.0" -o "$o.part$i" "$u" & pids+=($!)
+            done
+            for i in "${pids[@]}"; do wait "$i" || got=1; done
+            if [ "$got" = 0 ] && cat "$o".part* > "$o" 2>/dev/null && [ "$(stat -c %s "$o")" = "$sz" ]; then rm -f "$o".part*; return 0; fi
+            rm -f "$o" "$o".part*; return 1
+          }
+          got=0
+          while IFS= read -r u; do
+            [ -n "$u" ] || continue
+            rm -f "$SRC"
+            if curl_par "$u" "$SRC" && [ -s "$SRC" ]; then got=1; break; fi
+          done < <(printf '%s\n' "$URL"; printf '%s\n' "${SOURCES:-}")
+          [ "$got" = 1 ] || { echo "download failed"; exit 1; }
+          echo "source: $(printf '%s' "$SRC" | cut -c1-100) bytes=$(stat -c %s "$SRC")"
+          H="$(ffprobe -v error -select_streams v:0 -show_entries stream=height -of csv=p=0 "$SRC" | head -n1 | tr -d '\r')"
+          W="$(ffprobe -v error -select_streams v:0 -show_entries stream=width -of csv=p=0 "$SRC" | head -n1 | tr -d '\r')"
+          sf() {
+            local q="$1" w=0
+            case "$q" in 144) w=256 ;; 240) w=426 ;; 360) w=640 ;; 480) w=854 ;; 720) w=1280 ;; 1080) w=1920 ;; esac
+            if [ "$w" -gt 0 ] && [ "$W" -ge "$H" ]; then
+              if [ "$W" -le "$w" ]; then echo "scale=-2:-2"; else echo "scale=$w:-2"; fi
+            else
+              if [ "$H" -le "$q" ]; then echo "scale=-2:-2"; else echo "scale=-2:$q"; fi
+            fi
+          }
+          PX="${PRESET:-veryfast}"; echo "x264 preset: $PX"
+          NS=$(echo $QUALS | wc -w)
+          FC="[0:v:0]split=$NS"; i=0; for q in $QUALS; do FC="$FC[s$i]"; i=$((i+1)); done
+          i=0; ARGS=()
+          for q in $QUALS; do
+            FC="$FC;[s$i]$(sf "$q")[v$i]"
+            if [ "$q" = 1080 ] && [ -n "$BR1080" ]; then RC=(-b:v "$BR1080" -maxrate "$BR1080" -bufsize "$((BR1080*2))"); else RC=(-crf 23); fi
+            ARGS+=(-map "[v$i]" -map 0:a:0? -sn -c:v libx264 -preset "$PX" "${RC[@]}" -pix_fmt yuv420p -c:a aac -b:a 128k -movflags +faststart "work/seg-$q-$IDX.mp4")
+            i=$((i+1))
+          done
+          TIME=(-ss "$START"); [ "$LEN" -gt 0 ] && TIME+=(-t "$LEN")
+          echo "T_SEG_START $(date -u +%H:%M:%S) idx=$IDX start=$START len=$LEN q=$QUALS"
+          ffmpeg -nostdin -loglevel error -y "${TIME[@]}" -i "$SRC" -filter_complex "$FC" "${ARGS[@]}"
+          echo "T_SEG_DONE $(date -u +%H:%M:%S)"
+          TAG="part-$VID"
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" -t "$TAG" -n "temporary: parallel slices (auto-deleted)" >/dev/null
+          for q in $QUALS; do gh release upload "$TAG" "work/seg-$q-$IDX.mp4" --clobber & done
+          wait
+          printf 'ok\n' > "work/done-$IDX.txt"
+          gh release upload "$TAG" "work/done-$IDX.txt" --clobber
+          echo uploaded
